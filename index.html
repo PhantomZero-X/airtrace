@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AirTrace — Live Hand Tracking &amp; Air Writing in Your Browser</title>
+<meta name="description" content="AirTrace tracks your hand through your webcam in real time and reconstructs your air-writing on a canvas. Pinch to draw, release to lift the pen. 100% client-side: video never leaves your device.">
+<link rel="canonical" href="https://phantomzero-x.github.io/airtrace/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="AirTrace — Live Hand Tracking &amp; Air Writing">
+<meta property="og:description" content="Pinch your fingers and write in the air. Real-time MediaPipe hand tracking, fully in-browser — your video never leaves your device.">
+<meta property="og:url" content="https://phantomzero-x.github.io/airtrace/">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="AirTrace — Live Hand Tracking &amp; Air Writing">
+<meta name="twitter:description" content="Pinch to draw in the air with your webcam. 100% client-side, no uploads, no accounts.">
+<meta name="theme-color" content="#0b0f14">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f14'/%3E%3Cpath d='M10 44 C20 20, 30 52, 40 28 S54 18, 56 22' fill='none' stroke='%232dd4bf' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='56' cy='22' r='5' fill='%23fbbf24'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#0b0f14"/><path d="M10 44 C20 20, 30 52, 40 28 S54 18, 56 22" fill="none" stroke="#2dd4bf" stroke-width="5" stroke-linecap="round"/><circle cx="56" cy="22" r="5" fill="#fbbf24"/></svg>
+    <div>
+      <h1>AirTrace</h1>
+      <p>Live hand tracking &amp; air-writing</p>
+    </div>
+  </div>
+  <div class="privacy-badge" title="All processing happens locally in this tab">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 3v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V5l8-3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M8.5 12l2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>100% on-device<br><small>Video never leaves your browser</small></span>
+  </div>
+</header>
+
+<main>
+  <section class="stage-grid">
+    <!-- Camera + tracking overlay -->
+    <div class="panel stage-panel">
+      <div class="panel-head">
+        <h2>Camera</h2>
+        <span id="statusPill" class="pill pill-idle">Idle</span>
+      </div>
+      <div id="stage" class="stage">
+        <video id="video" playsinline muted autoplay></video>
+        <canvas id="overlay"></canvas>
+        <div id="stageMessage" class="stage-message">
+          <div class="stage-message-inner">
+            <p id="stageMessageTitle" class="stage-message-title">Your hand is the pen.</p>
+            <p id="stageMessageBody">Start the camera, pinch your thumb and index finger together, and write in the air. The tracking model runs locally — nothing is uploaded, recorded, or sent anywhere.</p>
+            <button id="startBtn" class="btn btn-primary btn-big" type="button">Start camera</button>
+            <p id="stageHint" class="stage-hint">First start downloads the hand-tracking model (~8 MB) from Google's CDN. After that it's cached.</p>
+          </div>
+        </div>
+        <div id="penIndicator" class="pen-indicator" hidden>✎ PEN DOWN</div>
+      </div>
+      <div class="stats" aria-live="polite">
+        <div class="stat"><span class="stat-label">FPS</span><span id="statFps" class="stat-value">—</span></div>
+        <div class="stat"><span class="stat-label">Hands</span><span id="statHands" class="stat-value">0</span></div>
+        <div class="stat"><span class="stat-label">Hand</span><span id="statHandedness" class="stat-value">—</span></div>
+        <div class="stat"><span class="stat-label">Pen</span><span id="statPen" class="stat-value">up</span></div>
+        <div class="stat"><span class="stat-label">Taps</span><span id="statTaps" class="stat-value">0</span></div>
+        <div class="stat"><span class="stat-label">Strokes</span><span id="statStrokes" class="stat-value">0</span></div>
+      </div>
+    </div>
+
+    <!-- Reconstructed drawing -->
+    <div class="panel draw-panel">
+      <div class="panel-head">
+        <h2>Air-writing canvas</h2>
+        <span class="pill pill-dim">reconstructed live</span>
+      </div>
+      <div class="draw-wrap">
+        <canvas id="drawing" width="960" height="720"></canvas>
+        <p id="drawPlaceholder" class="draw-placeholder">Pinch and write — your strokes land here.</p>
+      </div>
+      <div class="draw-actions">
+        <button id="undoBtn" class="btn" type="button">Undo stroke</button>
+        <button id="clearBtn" class="btn" type="button">Clear</button>
+        <button id="saveBtn" class="btn btn-accent" type="button">Save PNG</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Controls -->
+  <section class="panel controls" aria-label="Controls">
+    <div class="control-group">
+      <button id="toggleBtn" class="btn btn-primary" type="button">Start camera</button>
+      <label class="field">
+        <span>Camera</span>
+        <select id="cameraSelect" disabled><option value="">Default camera</option></select>
+      </label>
+    </div>
+    <div class="control-group">
+      <label class="field">
+        <span>Draw mode</span>
+        <select id="modeSelect">
+          <option value="pinch" selected>Pinch to draw</option>
+          <option value="trail">Index-finger trail (always on)</option>
+        </select>
+      </label>
+      <label class="switch-field">
+        <input type="checkbox" id="mirrorToggle" checked>
+        <span>Mirror view</span>
+      </label>
+      <label class="switch-field">
+        <input type="checkbox" id="overlayToggle" checked>
+        <span>Strokes on video</span>
+      </label>
+      <label class="switch-field">
+        <input type="checkbox" id="skeletonToggle" checked>
+        <span>Hand skeleton</span>
+      </label>
+    </div>
+    <div class="control-group">
+      <div class="field">
+        <span>Stroke color</span>
+        <div class="swatches" id="swatches" role="radiogroup" aria-label="Stroke color">
+          <button type="button" class="swatch is-active" data-color="#2dd4bf" style="--c:#2dd4bf" aria-label="Teal"></button>
+          <button type="button" class="swatch" data-color="#f8fafc" style="--c:#f8fafc" aria-label="White"></button>
+          <button type="button" class="swatch" data-color="#fbbf24" style="--c:#fbbf24" aria-label="Amber"></button>
+          <button type="button" class="swatch" data-color="#f472b6" style="--c:#f472b6" aria-label="Pink"></button>
+          <button type="button" class="swatch" data-color="#60a5fa" style="--c:#60a5fa" aria-label="Blue"></button>
+          <input type="color" id="colorInput" value="#2dd4bf" aria-label="Custom color">
+        </div>
+      </div>
+      <label class="field">
+        <span>Stroke size <output id="sizeOutput">4</output></span>
+        <input type="range" id="sizeRange" min="1" max="14" step="1" value="4">
+      </label>
+    </div>
+  </section>
+
+  <section class="howto">
+    <div class="howto-card">
+      <h3>How to write</h3>
+      <ol>
+        <li>Start the camera and hold one hand up, palm facing you.</li>
+        <li><strong>Pinch</strong> thumb + index fingertip together — pen down.</li>
+        <li>Move your hand to write. <strong>Release</strong> the pinch — pen up.</li>
+        <li>Undo, clear, or save your masterpiece as a PNG.</li>
+      </ol>
+    </div>
+    <div class="howto-card">
+      <h3>Tips that actually matter</h3>
+      <ul>
+        <li>Good, even lighting beats any setting in this app.</li>
+        <li>Keep your whole hand in frame, ~40–80 cm from the camera.</li>
+        <li>Write big and slow. Tiny fast scribbles turn to spaghetti.</li>
+        <li>The tap counter just counts fingertip taps for fun. It reads nothing.</li>
+      </ul>
+    </div>
+    <div class="howto-card">
+      <h3>Privacy, plainly</h3>
+      <p>MediaPipe's hand landmarker runs in this tab via WebAssembly. Your video frames are processed in memory and discarded — never uploaded, stored, or shared. The only network requests are the model files from Google/jsDelivr CDNs on first load. No accounts, no analytics, no cookies.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>AirTrace — built with <a href="https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker" rel="noopener">MediaPipe Hand Landmarker</a>. Source on <a href="https://github.com/PhantomZero-X/airtrace" rel="noopener">GitHub</a>.</p>
+</footer>
+
+<script src="js/logic.js"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
