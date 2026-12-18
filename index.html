@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AirTrace — Live Hand Tracking &amp; Air Writing in Your Browser</title>
-<meta name="description" content="AirTrace tracks your hand through your webcam in real time and reconstructs your air-writing on a canvas. Pinch to draw, release to lift the pen. 100% client-side: video never leaves your device.">
+<meta name="description" content="AirTrace tracks your hand through your webcam, reconstructs air-writing on a canvas, recognizes handwriting locally, and offers an on-screen air PIN pad. 100% client-side: video never leaves your device.">
 <link rel="canonical" href="https://phantomzero-x.github.io/airtrace/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="AirTrace — Live Hand Tracking &amp; Air Writing">
@@ -33,6 +33,11 @@
 </header>
 
 <main>
+  <nav class="mode-tabs" role="tablist" aria-label="App mode">
+    <button id="tabWrite" class="mode-tab is-active" type="button" role="tab" aria-selected="true">Handwriting</button>
+    <button id="tabPin" class="mode-tab" type="button" role="tab" aria-selected="false">Air PIN pad</button>
+  </nav>
+
   <section class="stage-grid">
     <!-- Camera + tracking overlay -->
     <div class="panel stage-panel">
@@ -64,7 +69,7 @@
     </div>
 
     <!-- Reconstructed drawing -->
-    <div class="panel draw-panel">
+    <div class="panel draw-panel" id="writePanel">
       <div class="panel-head">
         <h2>Air-writing canvas</h2>
         <span class="pill pill-dim">reconstructed live</span>
@@ -77,7 +82,53 @@
         <button id="undoBtn" class="btn" type="button">Undo stroke</button>
         <button id="clearBtn" class="btn" type="button">Clear</button>
         <button id="saveBtn" class="btn btn-accent" type="button">Save PNG</button>
+        <button id="exportBtn" class="btn" type="button">Export strokes JSON</button>
       </div>
+      <div class="recognize-box">
+        <div class="recognize-head">
+          <h3>Recognized text</h3>
+          <label class="field field-inline">
+            <span>Charset</span>
+            <select id="charsetSelect">
+              <option value="all" selected>Letters + digits</option>
+              <option value="letters">Letters only</option>
+              <option value="digits">Digits only</option>
+              <option value="upperDigits">Uppercase + digits</option>
+            </select>
+          </label>
+        </div>
+        <textarea id="recognizedText" rows="2" placeholder="Write big separated print letters, then hit Recognize. Low-confidence characters show as ? — this is a local template matcher, not magic OCR." aria-label="Recognized text, editable"></textarea>
+        <div class="draw-actions">
+          <button id="recognizeBtn" class="btn btn-primary" type="button">Recognize handwriting</button>
+          <button id="copyTextBtn" class="btn" type="button">Copy text</button>
+        </div>
+        <p id="recognizeStatus" class="recognize-status" aria-live="polite"></p>
+        <div id="candidateList" class="candidate-list" aria-label="Per-character candidates"></div>
+      </div>
+    </div>
+
+    <!-- Air PIN pad: this app's own on-screen keypad only -->
+    <div class="panel pin-panel" id="pinPanel" hidden>
+      <div class="panel-head">
+        <h2>Air PIN pad</h2>
+        <span class="pill pill-dim">session memory only</span>
+      </div>
+      <p id="pinPhase" class="pin-phase">Set a demo PIN (4–6 digits)</p>
+      <div id="pinDots" class="pin-dots" aria-label="PIN entry, masked"></div>
+      <p id="pinMessage" class="pin-message" aria-live="polite">Hover a key with your index fingertip for 0.6s, or pinch to tap it. Keyboard and mouse/touch also work.</p>
+      <div class="pin-wrap" id="pinWrap">
+        <div id="pinPad" class="pin-pad" role="group" aria-label="Numeric keypad"></div>
+        <div id="pinCursor" class="pin-cursor" hidden></div>
+      </div>
+      <div class="draw-actions">
+        <button id="pinSubmitBtn" class="btn btn-primary" type="button" disabled>Set PIN</button>
+        <button id="pinResetBtn" class="btn" type="button">Reset demo</button>
+      </div>
+      <label class="switch-field pin-random">
+        <input type="checkbox" id="pinRandomToggle">
+        <span>Randomized keypad layout</span>
+      </label>
+      <p class="pin-note">This pad only reads taps you intentionally make on <strong>this screen's keypad</strong> in front of your own camera. It does not read a physical phone, a hidden screen, or anyone else's hand. The demo PIN is kept in tab memory only — never shown, logged, stored, or sent anywhere — and unfinished entries auto-clear after 3 seconds.</p>
     </div>
   </section>
 
@@ -127,6 +178,14 @@
         <span>Stroke size <output id="sizeOutput">4</output></span>
         <input type="range" id="sizeRange" min="1" max="14" step="1" value="4">
       </label>
+      <label class="field">
+        <span>Pinch sensitivity <output id="pinchOutput">0.32</output></span>
+        <input type="range" id="pinchRange" min="0.15" max="0.55" step="0.01" value="0.32">
+      </label>
+      <label class="field">
+        <span>Smoothing cutoff <output id="smoothOutput">1.4</output></span>
+        <input type="range" id="smoothRange" min="0.4" max="3" step="0.1" value="1.4">
+      </label>
     </div>
   </section>
 
@@ -137,7 +196,8 @@
         <li>Start the camera and hold one hand up, palm facing you.</li>
         <li><strong>Pinch</strong> thumb + index fingertip together — pen down.</li>
         <li>Move your hand to write. <strong>Release</strong> the pinch — pen up.</li>
-        <li>Undo, clear, or save your masterpiece as a PNG.</li>
+        <li>Hit <strong>Recognize handwriting</strong> — separated print letters/digits work best. Tap a candidate chip to fix a character.</li>
+        <li>Undo, clear, save a PNG, or export the raw strokes as JSON.</li>
       </ol>
     </div>
     <div class="howto-card">
@@ -146,12 +206,13 @@
         <li>Good, even lighting beats any setting in this app.</li>
         <li>Keep your whole hand in frame, ~40–80 cm from the camera.</li>
         <li>Write big and slow. Tiny fast scribbles turn to spaghetti.</li>
-        <li>The tap counter just counts fingertip taps for fun. It reads nothing.</li>
+        <li>Recognition is a local template matcher. Cursive, tiny, or overlapping letters will score low and show as ? — that's honesty, not a bug.</li>
+        <li>Air PIN pad: dwell 0.6s on a key or pinch to tap. Randomized layout stops shoulder-surfers.</li>
       </ul>
     </div>
     <div class="howto-card">
       <h3>Privacy, plainly</h3>
-      <p>MediaPipe's hand landmarker runs in this tab via WebAssembly. Your video frames are processed in memory and discarded — never uploaded, stored, or shared. The only network requests are the model files from Google/jsDelivr CDNs on first load. No accounts, no analytics, no cookies.</p>
+      <p>MediaPipe's hand landmarker runs in this tab via WebAssembly. Your video frames are processed in memory and discarded — never uploaded, stored, or shared. The only network requests are the model files from Google/jsDelivr CDNs on first load. No accounts, no analytics, no cookies. The demo PIN never leaves tab memory and is never displayed or stored.</p>
     </div>
   </section>
 </main>
@@ -161,6 +222,7 @@
 </footer>
 
 <script src="js/logic.js"></script>
+<script src="js/recognize.js"></script>
 <script type="module" src="js/app.js"></script>
 </body>
 </html>

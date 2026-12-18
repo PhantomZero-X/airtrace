@@ -183,25 +183,41 @@
       this.current = null;
       this.minPointDistance = minPointDistance;
     }
-    begin(point, { color = '#2dd4bf', size = 4 } = {}) {
-      this.current = { color, size, points: [{ x: point.x, y: point.y }] };
+    begin(point, { color = '#2dd4bf', size = 4, tMs = null } = {}) {
+      this.current = {
+        color, size, startedAt: tMs, endedAt: null,
+        points: [{ x: point.x, y: point.y, t: tMs }],
+      };
       this.strokes.push(this.current);
       return this.current;
     }
-    addPoint(point) {
+    addPoint(point, tMs = null) {
       if (!this.current) return false;
       const pts = this.current.points;
       const last = pts[pts.length - 1];
       if (dist2d(last, point) < this.minPointDistance) return false;
-      pts.push({ x: point.x, y: point.y });
+      pts.push({ x: point.x, y: point.y, t: tMs });
       return true;
     }
-    end() {
+    end(tMs = null) {
       // Drop accidental single-dot strokes shorter than a tap of ink?
       // No — a dot is a deliberate mark in air-writing (i-dots!). Keep it.
       const finished = this.current;
+      if (finished) finished.endedAt = tMs;
       this.current = null;
       return finished;
+    }
+    /* Plain JSON-able snapshot for stroke export. Contains only the
+       user's own stroke coordinates/timing — never video. */
+    exportData() {
+      return {
+        app: 'AirTrace', version: 2,
+        strokes: this.strokes.map((s) => ({
+          color: s.color, size: s.size,
+          startedAt: s.startedAt, endedAt: s.endedAt,
+          points: s.points.map((p) => ({ x: p.x, y: p.y, t: p.t ?? null })),
+        })),
+      };
     }
     get isDrawing() { return this.current !== null; }
     undo() {

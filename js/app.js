@@ -1,6 +1,7 @@
 /* AirTrace app — webcam + MediaPipe HandLandmarker, fully client-side.
    Video frames never leave this tab: no uploads, no storage, no analytics. */
 const L = window.AirTraceLogic;
+const R = window.AirTraceRecognize;
 
 const MEDIAPIPE_VERSION = '0.10.14';
 const VISION_BUNDLE_URL =
@@ -26,6 +27,18 @@ const els = {
   statFps: $('statFps'), statHands: $('statHands'),
   statHandedness: $('statHandedness'), statPen: $('statPen'),
   statTaps: $('statTaps'), statStrokes: $('statStrokes'),
+  tabWrite: $('tabWrite'), tabPin: $('tabPin'),
+  writePanel: $('writePanel'), pinPanel: $('pinPanel'),
+  recognizeBtn: $('recognizeBtn'), copyTextBtn: $('copyTextBtn'),
+  exportBtn: $('exportBtn'), charsetSelect: $('charsetSelect'),
+  recognizedText: $('recognizedText'), recognizeStatus: $('recognizeStatus'),
+  candidateList: $('candidateList'),
+  pinchRange: $('pinchRange'), pinchOutput: $('pinchOutput'),
+  smoothRange: $('smoothRange'), smoothOutput: $('smoothOutput'),
+  pinPhase: $('pinPhase'), pinDots: $('pinDots'), pinMessage: $('pinMessage'),
+  pinWrap: $('pinWrap'), pinPad: $('pinPad'), pinCursor: $('pinCursor'),
+  pinSubmitBtn: $('pinSubmitBtn'), pinResetBtn: $('pinResetBtn'),
+  pinRandomToggle: $('pinRandomToggle'),
 };
 const overlayCtx = els.overlay.getContext('2d');
 const drawCtx = els.drawing.getContext('2d');
@@ -49,6 +62,13 @@ const state = {
   size: 4,
   lastHands: [],        // [{landmarks, handedness}] display-space
   penPoint: null,       // display-space, for overlay highlight
+  appMode: 'write',     // 'write' | 'pin'
+  pinchHeld: false,     // pinch state in PIN mode (no drawing there)
+  cursorSmoother: new L.PointSmoother({ minCutoff: 1.8, beta: 0.06 }),
+  pin: new R.PinPad(),
+  dwell: new R.DwellSelector({ dwellMs: 600, debounceMs: 350 }),
+  pinHoverKey: null,
+  charMeta: [],         // [{pos}] mapping candidate chips to textarea offsets
 };
 
 /* ---------------- UI helpers ---------------- */
@@ -78,7 +98,7 @@ function updateStats({ fps, hands, handedness } = {}) {
   els.statPen.textContent = state.penDown ? 'DOWN' : 'up';
   els.statTaps.textContent = String(state.tap.count);
   els.statStrokes.textContent = String(state.strokes.strokeCount);
-  els.penIndicator.hidden = !state.penDown;
+  els.penIndicator.hidden = !state.penDown || state.appMode !== 'write';
   els.drawPlaceholder.style.display = state.strokes.strokeCount ? 'none' : '';
 }
 
@@ -282,10 +302,10 @@ function setPenDown(down, point) {
   if (down && point) {
     state.smoother.reset();
     const p = state.smoother.update(point, performance.now());
-    state.strokes.begin(p, { color: state.color, size: state.size });
+    state.strokes.begin(p, { color: state.color, size: state.size, tMs: performance.now() });
     renderDrawing();
   } else if (!down) {
-    state.strokes.end();
+    state.strokes.end(performance.now());
     renderDrawing();
   }
   updateStats();
@@ -304,13 +324,35 @@ function processResults(results, tMs) {
   if (!primary) {
     state.penPoint = null;
     state.pinch.reset();
+    state.pinchHeld = false;
     if (state.penDown) setPenDown(false);
+    if (state.appMode === 'pin') updatePinCursor(null, tMs);
+    setStatus(state.running ? 'No hand' : 'Idle', state.running ? 'warn' : 'idle');
     updateStats({ hands: 0, handedness: '—' });
     return;
   }
+  if (state.running) setStatus('Live', 'live');
 
   const indexTip = primary.landmarks[L.LM.INDEX_TIP];
   const thumbTip = primary.landmarks[L.LM.THUMB_TIP];
+
+  if (state.appMode === 'pin') {
+    // PIN mode: index fingertip is a cursor over THIS app's keypad.
+    // Dwell 600ms or pinch to select. Nothing is drawn or recorded.
+    const cursor = state.cursorSmoother.update(indexTip, tMs);
+    state.penPoint = cursor;
+    const ratio = L.pinchRatio(primary.raw);
+    const transition = state.pinch.update(ratio);
+    if (transition === 'down') state.pinchHeld = true;
+    else if (transition === 'up') state.pinchHeld = false;
+    updatePinCursor(cursor, tMs, transition === 'down');
+    updateStats({
+      hands: hands.length,
+      handedness: hands.map((hd) => hd.handedness).filter(Boolean).join(' + ') || '—',
+    });
+    return;
+  }
+
   const mode = els.modeSelect.value;
 
   // Tap counter runs on the index fingertip, always. Counting only.
@@ -330,7 +372,7 @@ function processResults(results, tMs) {
 
   const smoothed = state.smoother.update(penRaw, tMs);
   state.penPoint = smoothed;
-  if (state.penDown && state.strokes.addPoint(smoothed)) renderDrawing();
+  if (state.penDown && state.strokes.addPoint(smoothed, tMs)) renderDrawing();
 
   updateStats({
     hands: hands.length,
@@ -487,6 +529,10 @@ els.undoBtn.addEventListener('click', () => {
 els.clearBtn.addEventListener('click', () => {
   if (state.penDown) setPenDown(false);
   state.strokes.clear();
+  els.recognizedText.value = '';
+  els.candidateList.innerHTML = '';
+  els.recognizeStatus.textContent = '';
+  state.charMeta = [];
   renderDrawing();
 });
 els.saveBtn.addEventListener('click', () => {
@@ -503,6 +549,300 @@ document.addEventListener('visibilitychange', () => {
   // timestamp backlog when we come back.
   if (!document.hidden) state.lastVideoTime = -1;
 });
+
+/* ---------------- App mode tabs ---------------- */
+function setAppMode(mode) {
+  if (mode === state.appMode) return;
+  if (state.penDown) setPenDown(false);
+  state.appMode = mode;
+  state.pinch.reset();
+  state.pinchHeld = false;
+  state.dwell.reset();
+  state.cursorSmoother.reset();
+  els.tabWrite.classList.toggle('is-active', mode === 'write');
+  els.tabPin.classList.toggle('is-active', mode === 'pin');
+  els.tabWrite.setAttribute('aria-selected', String(mode === 'write'));
+  els.tabPin.setAttribute('aria-selected', String(mode === 'pin'));
+  els.writePanel.hidden = mode !== 'write';
+  els.pinPanel.hidden = mode !== 'pin';
+  if (mode !== 'pin') updatePinCursor(null, performance.now());
+  resizeOverlay();
+  updateStats();
+}
+els.tabWrite.addEventListener('click', () => setAppMode('write'));
+els.tabPin.addEventListener('click', () => setAppMode('pin'));
+
+/* ---------------- Handwriting recognition ---------------- */
+function runRecognition() {
+  if (!state.strokes.strokeCount) {
+    els.recognizeStatus.textContent = 'Nothing to recognize yet — pinch and write something first.';
+    return;
+  }
+  if (state.penDown) setPenDown(false);
+  const result = R.recognizeText(state.strokes.strokes, { charset: els.charsetSelect.value });
+  els.recognizedText.value = result.text;
+  els.candidateList.innerHTML = '';
+  state.charMeta = [];
+
+  let pos = 0;
+  let total = 0;
+  let lowCount = 0;
+  let confSum = 0;
+  result.words.forEach((word, wi) => {
+    if (wi > 0) {
+      pos += 1; // space or newline
+      const sep = document.createElement('span');
+      sep.className = 'cand-space';
+      sep.textContent = word.lineBreakBefore ? '↵' : '·';
+      els.candidateList.appendChild(sep);
+    }
+    word.chars.forEach((c) => {
+      const metaIndex = state.charMeta.length;
+      state.charMeta.push({ pos });
+      pos += 1;
+      total += 1;
+      confSum += c.confidence;
+      if (c.lowConfidence) lowCount += 1;
+
+      const box = document.createElement('div');
+      box.className = 'candidate-char' + (c.lowConfidence ? ' is-low' : '');
+      const main = document.createElement('div');
+      main.className = 'cand-main';
+      main.textContent = c.char;
+      const conf = document.createElement('div');
+      conf.className = 'cand-conf';
+      conf.textContent = `${Math.round(c.confidence * 100)}% match`;
+      const chips = document.createElement('div');
+      chips.className = 'cand-chips';
+      c.candidates.forEach((cand) => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'cand-chip';
+        chip.title = `Use "${cand.char}" (${Math.round(cand.confidence * 100)}% match)`;
+        chip.textContent = cand.char;
+        const small = document.createElement('small');
+        small.textContent = `${Math.round(cand.confidence * 100)}%`;
+        chip.appendChild(small);
+        chip.addEventListener('click', () => {
+          const at = state.charMeta[metaIndex].pos;
+          const text = els.recognizedText.value;
+          els.recognizedText.value = text.slice(0, at) + cand.char + text.slice(at + 1);
+          main.textContent = cand.char;
+          box.classList.remove('is-low');
+        });
+        chips.appendChild(chip);
+      });
+      box.append(main, conf, chips);
+      els.candidateList.appendChild(box);
+    });
+  });
+
+  const avg = total ? Math.round((confSum / total) * 100) : 0;
+  els.recognizeStatus.textContent = total
+    ? `${total} character${total === 1 ? '' : 's'} recognized locally, average match ${avg}%.`
+      + (lowCount
+        ? ` ${lowCount} low-confidence character${lowCount === 1 ? '' : 's'} shown as ? — pick a candidate chip or rewrite bigger and more separated.`
+        : ' Tap a candidate chip to swap any character.')
+    : 'No characters found in those strokes.';
+}
+els.recognizeBtn.addEventListener('click', runRecognition);
+els.charsetSelect.addEventListener('change', () => {
+  if (state.strokes.strokeCount && els.recognizedText.value) runRecognition();
+});
+
+els.copyTextBtn.addEventListener('click', async () => {
+  const text = els.recognizedText.value;
+  if (!text) {
+    els.recognizeStatus.textContent = 'Nothing to copy yet.';
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    els.recognizeStatus.textContent = 'Copied to clipboard.';
+  } catch {
+    els.recognizedText.select();
+    document.execCommand('copy');
+    els.recognizeStatus.textContent = 'Copied to clipboard.';
+  }
+});
+
+els.exportBtn.addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(state.strokes.exportData(), null, 2)],
+    { type: 'application/json' });
+  const a = document.createElement('a');
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  a.download = `airtrace-strokes-${stamp}.json`;
+  a.href = URL.createObjectURL(blob);
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+/* ---------------- Tuning sliders ---------------- */
+els.pinchRange.addEventListener('input', () => {
+  const down = Number(els.pinchRange.value);
+  state.pinch.downThreshold = down;
+  state.pinch.upThreshold = down + 0.13; // keep the hysteresis band
+  els.pinchOutput.textContent = down.toFixed(2);
+});
+els.smoothRange.addEventListener('input', () => {
+  const cutoff = Number(els.smoothRange.value);
+  els.smoothOutput.textContent = cutoff.toFixed(1);
+  // Lower cutoff = smoother but laggier; higher = snappier but jitterier.
+  state.smoother = new L.PointSmoother({ minCutoff: cutoff, beta: 0.05 });
+  state.cursorSmoother = new L.PointSmoother({ minCutoff: cutoff + 0.4, beta: 0.06 });
+});
+
+/* ---------------- Air PIN pad ----------------
+   Only this app's on-screen keypad, only intentional taps in front of
+   the user's own camera. Digits are never rendered, logged, or stored. */
+const PIN_HINT = 'Hover a key with your index fingertip for 0.6s, or pinch to tap it. Keyboard and mouse/touch also work.';
+
+function renderPinPad() {
+  const digits = els.pinRandomToggle.checked
+    ? R.shuffledDigits()
+    : ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+  const slots = [...digits.slice(0, 9), 'clear', digits[9], 'back'];
+  els.pinPad.innerHTML = '';
+  for (const key of slots) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pin-key' + (/^[0-9]$/.test(key) ? '' : ' is-action');
+    btn.dataset.key = key;
+    btn.setAttribute('aria-label',
+      key === 'back' ? 'Backspace' : key === 'clear' ? 'Clear entry' : `Digit ${key}`);
+    const span = document.createElement('span');
+    span.textContent = key === 'back' ? '⌫' : key === 'clear' ? 'Clear' : key;
+    btn.appendChild(span);
+    btn.addEventListener('click', () => pinInput(key));
+    els.pinPad.appendChild(btn);
+  }
+}
+
+function renderPin(message, kind = '') {
+  const pin = state.pin;
+  els.pinPhase.textContent = pin.phase === 'set'
+    ? `Set a demo PIN (${pin.minLength}–${pin.maxLength} digits)`
+    : 'Re-enter your demo PIN';
+  const totalDots = pin.phase === 'verify' && pin.demoLength ? pin.demoLength : pin.maxLength;
+  els.pinDots.innerHTML = '';
+  for (let i = 0; i < totalDots; i++) {
+    const dot = document.createElement('span');
+    dot.className = 'pin-dot' + (i < pin.entryLength ? ' is-filled' : '');
+    els.pinDots.appendChild(dot);
+  }
+  els.pinSubmitBtn.textContent = pin.phase === 'set' ? 'Set PIN' : 'Check PIN';
+  els.pinSubmitBtn.disabled = !pin.canSubmit;
+  if (message !== undefined) {
+    els.pinMessage.textContent = message;
+    els.pinMessage.className = 'pin-message' + (kind ? ` is-${kind}` : '');
+  }
+}
+
+function pinInput(key) {
+  const event = state.pin.input(key, performance.now());
+  const btn = els.pinPad.querySelector(`[data-key="${key}"]`);
+  if (btn) {
+    btn.classList.add('is-pressed');
+    setTimeout(() => btn.classList.remove('is-pressed'), 160);
+  }
+  switch (event) {
+    case 'set':
+      renderPin('Demo PIN set. Now re-enter it to prove the pad works. It exists only in this tab\'s memory.', 'good');
+      break;
+    case 'match':
+      renderPin('Match. That is exactly the demo PIN you set. Entry auto-cleared.', 'good');
+      break;
+    case 'mismatch':
+      renderPin('No match. Entry auto-cleared — try again, or reset the demo.', 'bad');
+      break;
+    case 'too-short':
+      renderPin(`Too short — a demo PIN needs at least ${state.pin.minLength} digits.`, 'bad');
+      break;
+    case 'full':
+      renderPin(`Maximum ${state.pin.maxLength} digits. Hit Set PIN, backspace, or clear.`, 'bad');
+      break;
+    case 'incomplete':
+      renderPin('Entry incomplete.', 'bad');
+      break;
+    default:
+      renderPin(PIN_HINT);
+  }
+}
+
+/* Fingertip cursor over the keypad. point is display-space 0..1, mapped
+   onto the keypad box; hover is resolved against the real key rects. */
+function updatePinCursor(point, tMs, pinchPressed = false) {
+  if (!point || state.appMode !== 'pin') {
+    els.pinCursor.hidden = true;
+    state.pinHoverKey = null;
+    state.dwell.update(null, tMs);
+    els.pinPad.querySelectorAll('.pin-key').forEach((k) => {
+      k.classList.remove('is-hover');
+      k.style.setProperty('--dwell', '0');
+      k.style.setProperty('--dwell-on', '0');
+    });
+    return;
+  }
+  const wrapRect = els.pinWrap.getBoundingClientRect();
+  const cx = wrapRect.left + point.x * wrapRect.width;
+  const cy = wrapRect.top + point.y * wrapRect.height;
+  els.pinCursor.hidden = false;
+  els.pinCursor.style.left = `${point.x * 100}%`;
+  els.pinCursor.style.top = `${point.y * 100}%`;
+  els.pinCursor.classList.toggle('is-pinch', state.pinchHeld);
+
+  const hit = document.elementFromPoint(cx, cy);
+  const keyEl = hit && hit.closest ? hit.closest('.pin-key') : null;
+  const hoverKey = keyEl && els.pinPad.contains(keyEl) ? keyEl.dataset.key : null;
+  state.pinHoverKey = hoverKey;
+
+  let fired = null;
+  if (pinchPressed && hoverKey) fired = state.dwell.pinchSelect(hoverKey, tMs);
+  if (!fired) fired = state.dwell.update(hoverKey, tMs);
+  if (fired) pinInput(fired);
+
+  const progress = state.dwell.progress(tMs);
+  els.pinPad.querySelectorAll('.pin-key').forEach((k) => {
+    const isHover = k.dataset.key === hoverKey;
+    k.classList.toggle('is-hover', isHover);
+    k.style.setProperty('--dwell', isHover ? String(progress) : '0');
+    k.style.setProperty('--dwell-on', isHover && progress > 0 ? '1' : '0');
+  });
+}
+
+els.pinSubmitBtn.addEventListener('click', () => pinInput('submit'));
+els.pinResetBtn.addEventListener('click', () => {
+  state.pin.reset();
+  state.dwell.reset();
+  renderPin('Demo wiped. Set a new demo PIN whenever you are ready.');
+});
+els.pinRandomToggle.addEventListener('change', () => {
+  renderPinPad();
+  renderPin(els.pinRandomToggle.checked
+    ? 'Randomized layout on. Shoulder-surfers hate this one trick.'
+    : PIN_HINT);
+});
+
+/* Idle auto-clear for unfinished PIN entries. */
+setInterval(() => {
+  if (state.pin.tick(performance.now()) === 'auto-cleared') {
+    renderPin('Entry auto-cleared after 3 idle seconds. Nothing was stored.', 'bad');
+  }
+}, 250);
+
+/* Keyboard fallback for the PIN pad (accessibility + no-camera testing). */
+document.addEventListener('keydown', (e) => {
+  if (state.appMode !== 'pin') return;
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (/^[0-9]$/.test(e.key)) pinInput(e.key);
+  else if (e.key === 'Backspace') { e.preventDefault(); pinInput('back'); }
+  else if (e.key === 'Enter') pinInput('submit');
+  else if (e.key === 'Escape') pinInput('clear');
+});
+
+renderPinPad();
+renderPin(PIN_HINT);
 
 /* ---------------- Init ---------------- */
 resizeOverlay();
